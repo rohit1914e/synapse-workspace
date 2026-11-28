@@ -1,0 +1,290 @@
+// Synapse data model.
+// Document and whiteboard *content* is a Yjs CRDT: it lives in DocumentState
+// (a compacted binary snapshot) plus DocumentUpdate (the append-only log of
+// updates received since that snapshot). Everything relational (titles,
+// comments, tasks, members) is ordinary rows. Activity is append-only,
+// enforced by a trigger.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  OWNER
+  EDITOR
+  VIEWER
+}
+
+enum DocumentKind {
+  DOC
+  BOARD
+}
+
+enum VersionKind {
+  AUTO
+  MANUAL
+  BACKUP
+}
+
+enum TaskStatus {
+  TODO
+  IN_PROGRESS
+  IN_REVIEW
+  DONE
+}
+
+enum NotificationType {
+  MENTION
+  ASSIGNED
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  passwordHash String
+  /// Colour of this person's live cursor and presence tag.
+  color        String
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+
+  sessions      Session[]
+  memberships   Membership[]
+  comments      Comment[]
+  assignedTasks Task[]         @relation("assignee")
+  notifications Notification[] @relation("recipient")
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  userId    String
+  expiresAt DateTime @db.Timestamptz(3)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model RateLimit {
+  key         String   @id
+  windowStart DateTime @db.Timestamptz(3)
+  count       Int
+}
+
+model Workspace {
+  id             String   @id @default(cuid())
+  slug           String   @unique
+  name           String
+  /// Next task number (SYN-1, SYN-2 …), incremented under row lock.
+  nextTaskNumber Int      @default(1)
+  createdAt      DateTime @default(now()) @db.Timestamptz(3)
+
+  memberships   Membership[]
+  invitations   Invitation[]
+  documents     Document[]
+  tasks         Task[]
+  activities    Activity[]
+  notifications Notification[]
+}
+
+model Membership {
+  id          String   @id @default(cuid())
+  userId      String
+  workspaceId String
+  role        Role
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, workspaceId])
+  @@index([workspaceId])
+}
+
+/// A single-use join link. Only the SHA-256 of the token is stored.
+model Invitation {
+  id           String    @id @default(cuid())
+  workspaceId  String
+  role         Role
+  /// Optional: when set, only this address can accept.
+  email        String?
+  tokenHash    String    @unique
+  createdById  String
+  expiresAt    DateTime  @db.Timestamptz(3)
+  acceptedAt   DateTime? @db.Timestamptz(3)
+  acceptedById String?
+  revokedAt    DateTime? @db.Timestamptz(3)
+  createdAt    DateTime  @default(now()) @db.Timestamptz(3)
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId])
+}
+
+model Document {
+  id          String       @id @default(cuid())
+  workspaceId String
+  kind        DocumentKind
+  title       String
+  createdById String
+  createdAt   DateTime     @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime     @default(now()) @db.Timestamptz(3)
+
+  workspace Workspace          @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  state     DocumentState?
+  updates   DocumentUpdate[]
+  versions  DocumentVersion[]
+  comments  Comment[]
+  taskLinks TaskDocument[]
+
+  @@index([workspaceId, updatedAt])
+}
+
+/// Compacted Yjs state (Y.encodeStateAsUpdate) written by the sync server.
+model DocumentState {
+  documentId String   @id
+  state      Bytes
+  updatedAt  DateTime @default(now()) @db.Timestamptz(3)
+
+  document Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+}
+
+/// Yjs updates received since the last compaction, so a crash loses nothing.
+model DocumentUpdate {
+  id         BigInt   @id @default(autoincrement())
+  documentId String
+  update     Bytes
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+
+  document Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@index([documentId, id])
+}
+
+model DocumentVersion {
+  id          String      @id @default(cuid())
+  documentId  String
+  kind        VersionKind
+  name        String?
+  state       Bytes
+  /// Size of the binary state, kept so lists don't need to load it.
+  byteLength  Int
+  createdById String?
+  createdAt   DateTime    @default(now()) @db.Timestamptz(3)
+
+  document Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@index([documentId, createdAt])
+}
+
+model Comment {
+  id           String    @id @default(cuid())
+  documentId   String
+  authorId     String
+  parentId     String?
+  body         String
+  /// The text that was selected when the comment was written.
+  quote        String?
+  resolvedAt   DateTime? @db.Timestamptz(3)
+  resolvedById String?
+  createdAt    DateTime  @default(now()) @db.Timestamptz(3)
+
+  document Document         @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  author   User             @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  parent   Comment?         @relation("thread", fields: [parentId], references: [id], onDelete: Cascade)
+  replies  Comment[]        @relation("thread")
+  mentions CommentMention[]
+
+  @@index([documentId, createdAt])
+}
+
+model CommentMention {
+  commentId String
+  userId    String
+
+  comment Comment @relation(fields: [commentId], references: [id], onDelete: Cascade)
+
+  @@id([commentId, userId])
+}
+
+model Notification {
+  id          String           @id @default(cuid())
+  userId      String
+  workspaceId String
+  type        NotificationType
+  actorId     String?
+  actorName   String
+  /// What the notification is about, for the link and the sentence.
+  documentId  String?
+  commentId   String?
+  taskId      String?
+  title       String
+  excerpt     String?
+  readAt      DateTime?        @db.Timestamptz(3)
+  createdAt   DateTime         @default(now()) @db.Timestamptz(3)
+
+  user      User      @relation("recipient", fields: [userId], references: [id], onDelete: Cascade)
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt, createdAt])
+}
+
+model Task {
+  id          String     @id @default(cuid())
+  workspaceId String
+  number      Int
+  title       String
+  description String     @default("")
+  status      TaskStatus @default(TODO)
+  /// Order inside a column; moves pick a value between the two neighbours.
+  position    Float
+  assigneeId  String?
+  dueDate     DateTime?  @db.Date
+  createdById String
+  /// Bumped on every edit; an edit that names an older version is rejected.
+  version     Int        @default(1)
+  createdAt   DateTime   @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime   @default(now()) @db.Timestamptz(3)
+
+  workspace Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  assignee  User?          @relation("assignee", fields: [assigneeId], references: [id], onDelete: SetNull)
+  docLinks  TaskDocument[]
+
+  @@unique([workspaceId, number])
+  @@index([workspaceId, status, position])
+}
+
+model TaskDocument {
+  taskId     String
+  documentId String
+
+  task     Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  document Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@id([taskId, documentId])
+}
+
+/// Append-only: a trigger rejects UPDATE and DELETE (except a workspace cascade).
+model Activity {
+  id          BigInt   @id @default(autoincrement())
+  workspaceId String
+  actorId     String?
+  actorName   String
+  /// e.g. document.created, task.moved, comment.created, member.joined
+  verb        String
+  targetType  String
+  targetId    String
+  /// Display details captured at the time (titles, from/to columns).
+  data        Json     @default("{}")
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, id])
+}
