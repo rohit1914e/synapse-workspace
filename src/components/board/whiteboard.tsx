@@ -431,7 +431,7 @@ export function Whiteboard({
         <div className="absolute top-0 left-0 origin-top-left" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.zoom})` }}>
           <svg className="pointer-events-none absolute top-0 left-0 overflow-visible" width="1" height="1" aria-hidden="true">
             <defs>
-              {SWATCHES.concat(PERSON_COLORS).map((c) => (
+              {[...new Set([...SWATCHES, ...PERSON_COLORS])].map((c) => (
                 <marker key={c} id={`head-${c.slice(1)}`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                   <path d="M0 0 L10 5 L0 10 z" fill={c} />
                 </marker>
